@@ -95,8 +95,12 @@ Tracked malicious package versions:
 
 - `axios@1.14.1`
 - `axios@0.30.4`
-- `plain-crypto-js@4.2.0`
 - `plain-crypto-js@4.2.1`
+- `@shadanai/openclaw@2026.3.31-2`
+- `@shadanai/openclaw@2026.3.31-1`
+- `@shadanai/openclaw@2026.3.28-3`
+- `@shadanai/openclaw@2026.3.28-2`
+- `@qqbrowser/openclaw-qbot@0.0.130`
 
 ### Cache
 
@@ -124,6 +128,7 @@ Linux:
 
 - `/tmp/ld.py`
 - `/tmp/6202033`
+- `/tmp/.{6}` hidden artifact heuristic
 - temp staging artifacts
 - running process command lines containing published IOC strings
 

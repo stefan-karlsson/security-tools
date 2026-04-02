@@ -569,7 +569,10 @@ static class HostScanner
         }
 
         var artifacts = GetHostArtifacts(platform);
-        var totalSurfaces = artifacts.Count + 1 + (platform == HostPlatform.Windows ? 1 : 0);
+        var totalSurfaces = artifacts.Count
+            + 1
+            + (platform == HostPlatform.Windows ? 1 : 0)
+            + (platform == HostPlatform.Linux ? 1 : 0);
         var scannedSurfaces = 0;
 
         foreach (var artifact in artifacts)
@@ -578,6 +581,14 @@ static class HostScanner
             accumulator.IncrementHostSurfacesScanned();
             progress.ReportHostSurface("Scanning host artifacts", scannedSurfaces, totalSurfaces, artifact.Path);
             await InspectArtifactAsync(artifact, accumulator);
+        }
+
+        if (platform == HostPlatform.Linux)
+        {
+            scannedSurfaces++;
+            accumulator.IncrementHostSurfacesScanned();
+            progress.ReportHostSurface("Scanning host heuristics", scannedSurfaces, totalSurfaces, "/tmp/.{6}");
+            ScanLinuxHiddenTmpArtifacts(accumulator);
         }
 
         scannedSurfaces++;
@@ -606,6 +617,66 @@ static class HostScanner
 
             ScanWindowsRunKey(accumulator);
         }
+    }
+
+    private static void ScanLinuxHiddenTmpArtifacts(ScanAccumulator accumulator)
+    {
+        const string tmpRoot = "/tmp";
+        if (!Directory.Exists(tmpRoot))
+        {
+            return;
+        }
+
+        foreach (var path in SafeEnumerateEntries(
+                     tmpRoot,
+                     Directory.EnumerateFiles,
+                     (entry, ex) => accumulator.AddSkip($"host-heuristic:{entry}", ex.Message)))
+        {
+            try
+            {
+                var name = Path.GetFileName(path);
+                if (!LooksLikeLinuxHiddenTmpPayload(name))
+                {
+                    continue;
+                }
+
+                var attributes = File.GetAttributes(path);
+                if ((attributes & FileAttributes.ReparsePoint) != 0)
+                {
+                    continue;
+                }
+
+                accumulator.AddFinding(
+                    category: "filesystem_heuristic",
+                    severity: Severity.Medium,
+                    source: path,
+                    matchedIndicator: "/tmp/.{6}",
+                    details: "Suspicious hidden /tmp artifact matching Axios campaign dropper pattern.",
+                    hash: null);
+            }
+            catch (Exception ex)
+            {
+                accumulator.AddSkip($"host-heuristic:{path}", ex.Message);
+            }
+        }
+    }
+
+    private static bool LooksLikeLinuxHiddenTmpPayload(string fileName)
+    {
+        if (fileName.Length != 7 || fileName[0] != '.')
+        {
+            return false;
+        }
+
+        for (var i = 1; i < fileName.Length; i++)
+        {
+            if (!char.IsLetterOrDigit(fileName[i]))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private static HostPlatform DetectPlatform()
@@ -1284,12 +1355,15 @@ static class PackageFileInspector
     public static bool ContainsCachePackageVersion(string text, PackageIndicator indicator)
     {
         var tarballUrl = $"registry.npmjs.org/{indicator.PackageName}/-/{indicator.PackageName}-{indicator.Version}.tgz";
+        var encodedPackageName = indicator.PackageName.Replace("/", "%2f", StringComparison.OrdinalIgnoreCase);
+        var encodedTarballUrl = $"registry.npmjs.org/{encodedPackageName}/-/{encodedPackageName}-{indicator.Version}.tgz";
         var npmPackageId = $"{indicator.PackageName}@{indicator.Version}";
         var npmAlias = $"{indicator.PackageName}@npm:{indicator.Version}";
         var pnpmPackageId = $"/{indicator.PackageName}@{indicator.Version}";
         var pnpmAlias = $"/{indicator.PackageName}@npm:{indicator.Version}";
 
         return text.Contains(tarballUrl, StringComparison.OrdinalIgnoreCase)
+            || text.Contains(encodedTarballUrl, StringComparison.OrdinalIgnoreCase)
             || text.Contains(npmPackageId, StringComparison.OrdinalIgnoreCase)
             || text.Contains(npmAlias, StringComparison.OrdinalIgnoreCase)
             || text.Contains(pnpmPackageId, StringComparison.OrdinalIgnoreCase)
@@ -1724,12 +1798,23 @@ static class PackageFileInspector
             candidate = candidate[4..];
         }
 
-        if (candidate.StartsWith('v'))
+        if (candidate.Contains('/'))
+        {
+            var lastAt = candidate.LastIndexOf('@');
+            if (lastAt > 0 && lastAt < candidate.Length - 1)
+            {
+                candidate = candidate[(lastAt + 1)..];
+            }
+        }
+
+        if (candidate.Length > 1 && candidate[0] == 'v' && char.IsDigit(candidate[1]))
         {
             candidate = candidate[1..];
         }
 
-        return IsExactVersion(candidate) ? candidate : null;
+        return IsExactVersion(candidate) || IsPinnedVersionToken(candidate)
+            ? candidate
+            : null;
     }
 
     private static bool IsExactVersion(string candidate)
@@ -1761,6 +1846,45 @@ static class PackageFileInspector
         }
 
         return dotCount == 2 && partLength > 0;
+    }
+
+    private static bool IsPinnedVersionToken(string candidate)
+    {
+        if (candidate.Length == 0)
+        {
+            return false;
+        }
+
+        if (candidate.StartsWith("^", StringComparison.Ordinal)
+            || candidate.StartsWith("~", StringComparison.Ordinal)
+            || candidate.StartsWith(">", StringComparison.Ordinal)
+            || candidate.StartsWith("<", StringComparison.Ordinal)
+            || candidate.StartsWith("*", StringComparison.Ordinal)
+            || candidate.Contains("||", StringComparison.Ordinal)
+            || candidate.Contains(' '))
+        {
+            return false;
+        }
+
+        if (candidate.StartsWith("workspace:", StringComparison.OrdinalIgnoreCase)
+            || candidate.StartsWith("file:", StringComparison.OrdinalIgnoreCase)
+            || candidate.StartsWith("link:", StringComparison.OrdinalIgnoreCase)
+            || candidate.StartsWith("git+", StringComparison.OrdinalIgnoreCase)
+            || candidate.StartsWith("http:", StringComparison.OrdinalIgnoreCase)
+            || candidate.StartsWith("https:", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        foreach (var ch in candidate)
+        {
+            if (!char.IsLetterOrDigit(ch) && ch is not '.' and not '-' and not '_')
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private static class HostScannerHashShim
@@ -2525,8 +2649,12 @@ static class IoCatalog
     [
         new("axios", "1.14.1", "2553649f232204966871cea80a5d0d6adc700ca"),
         new("axios", "0.30.4", "d6f3f62fd3b9f5432f5782b62d8cfd5247d5ee71"),
-        new("plain-crypto-js", "4.2.0", null),
         new("plain-crypto-js", "4.2.1", "07d889e2dadce6f3910dcbc253317d28ca61c766"),
+        new("@shadanai/openclaw", "2026.3.31-2", null),
+        new("@shadanai/openclaw", "2026.3.31-1", null),
+        new("@shadanai/openclaw", "2026.3.28-3", null),
+        new("@shadanai/openclaw", "2026.3.28-2", null),
+        new("@qqbrowser/openclaw-qbot", "0.0.130", null),
     ];
 
     public static readonly FrozenDictionary<string, FrozenSet<string>> PackageVersions =
@@ -2546,9 +2674,9 @@ static class IoCatalog
         new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
             ["setup.js"] = "e10b1fa84f1d6481625f741b69892780140d4e0e7769e7491e5f4d894c2e0e09",
-            ["ld.py"] = "6483c004e207137385f480909d6edecf1b699087378aa91745ecba7c3394f9d7",
-            ["6202033.ps1"] = "ed8560c1ac7ceb6983ba995124d5917dc1a00288912387a6389296637d5f815c",
-            ["system.bat"] = "e49c2732fb9861548208a78e72996b9c3c470b6b562576924bcc3a9fb75bf9ff",
+            ["ld.py"] = "fcb81618bb15edfdedfb638b4c08a2af9cac9ecfa551af135a8402bf980375cf",
+            ["6202033.ps1"] = "617b67a8e1210e4fc87c92d1d1da45a2f311c08d26e89b12307cf583c900d101",
+            ["system.bat"] = "f7d335205b8d7b20208fb3ef93ee6dc817905dc3ae0c10a0b164f4e7d07121cd",
             ["com.apple.act.mond"] = "92ff08773995ebc8d55ec4b8e1a225d0d1e51efa4ef88b8849d0071230c9645a",
         }.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
 
@@ -2561,6 +2689,7 @@ static class IoCatalog
         "packages.npm.org/product1",
         "packages.npm.org/product2",
         "MicrosoftUpdate",
+        "mozilla/4.0 (compatible; msie 8.0; windows nt 5.1; trident/4.0)",
     ];
 
     public static readonly FrozenSet<string> TrackedPackageNames =
